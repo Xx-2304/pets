@@ -1,0 +1,14 @@
+# môi trường và sản phẩm dựng
+.venv/
+__pycache__/
+*.pyc
+build/
+build_setup/
+dist/
+installer_payload/
+# dữ liệu cá nhân của người dùng (cài đặt, sổ chi tiêu, nhắc việc, trạng thái pet...)
+data/
+# bản sao lưu, xem thử
+backup/
+*.log
+release/

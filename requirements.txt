@@ -1,0 +1,14 @@
+numpy>=2.0
+pillow>=11.0
+psutil>=6.0
+PyQt5==5.15.11
+pywin32>=306
+winrt-runtime>=2.0
+winrt-Windows.ApplicationModel>=2.0
+winrt-Windows.Foundation>=2.0
+winrt-Windows.Foundation.Collections>=2.0
+winrt-Windows.Storage.Streams>=2.0
+winrt-Windows.UI.Notifications>=2.0
+winrt-Windows.UI.Notifications.Management>=2.0
+# chỉ cần khi tự đóng gói .exe
+# pyinstaller>=6.0
