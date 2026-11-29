@@ -894,6 +894,9 @@ class Friends:
                     sleeper.dream_visitors[pet.species] = "approaching"
 
     def tick(self):
+        want_ms = 60 if (self.gathering or self.scene or self.queue) else 250
+        if self.timer.interval() != want_ms:
+            self.timer.setInterval(want_ms)
         now = time.time()
         if self.gathering:
             self._gather_tick(now)

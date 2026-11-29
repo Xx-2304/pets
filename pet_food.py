@@ -1,7 +1,130 @@
 """Ăn uống, đói, béo lên và tập thể dục."""
+import hashlib
+import io
+import zipfile
+
 import numpy as np
+from PIL import Image
 
 from common import *  # noqa: F401,F403
+
+CORE_ANIMS = frozenset({"idle", "walk", "run", "sit", "sleep", "fall", "jump", "look_l", "look_r", "fly", "surf"})
+SPRITE_CACHE_VER = 1
+
+
+class LazyFrames(dict):
+    """Lưu danh sách animation dưới dạng dict: chỉ giữ QPixmap của các động tác hay dùng,
+    các động tác ít dùng giữ dạng PNG nén trong RAM và tự giải phóng sau thời gian nhàn rỗi."""
+
+    def __init__(self, specs, blobs=None, core=CORE_ANIMS, prebuilt=None):
+        super().__init__()
+        self._specs = specs
+        self._blobs = blobs or {}
+        self._core = set(core)
+        self._last_used = {}
+        now = time.monotonic()
+        prebuilt = prebuilt or {}
+        for name in specs:
+            if name in prebuilt and (name in self._core or name not in self._blobs):
+                super().__setitem__(name, prebuilt[name])
+                self._last_used[name] = now
+            else:
+                super().__setitem__(name, None)
+
+    def _decode(self, name):
+        info = self._specs[name]
+        w, h = info["w"], info["h"]
+        sheet = QtGui.QImage.fromData(self._blobs[name], "PNG")
+        if sheet.isNull() or w <= 0 or h <= 0:
+            raise ValueError(f"Invalid cached sprite strip: {name}")
+        n_uniq = max(1, sheet.width() // w)
+        pixs = [QtGui.QPixmap.fromImage(sheet.copy(i * w, 0, w, h)) for i in range(n_uniq)]
+        return [(pixs[oi], pixs[bi], dur) for oi, bi, dur in info["frames"]]
+
+    def __getitem__(self, name):
+        val = super().__getitem__(name)
+        if val is None:
+            val = self._decode(name)
+            super().__setitem__(name, val)
+        self._last_used[name] = time.monotonic()
+        return val
+
+    def get(self, name, default=None):
+        if name not in self:
+            return default
+        return self[name]
+
+    def items(self):
+        return [(k, self[k]) for k in self.keys()]
+
+    def values(self):
+        return [self[k] for k in self.keys()]
+
+    def cleanup_idle(self, cutoff_mono):
+        if not self._blobs:
+            return
+        for name in list(self.keys()):
+            if (name not in self._core and name in self._blobs
+                    and super().__getitem__(name) is not None
+                    and self._last_used.get(name, 0.0) < cutoff_mono):
+                super().__setitem__(name, None)
+
+
+def _pixmap_to_rgba(pm):
+    im = pm.toImage().convertToFormat(QtGui.QImage.Format_RGBA8888)
+    w, h, bpl = im.width(), im.height(), im.bytesPerLine()
+    raw = im.constBits().asstring(h * bpl)
+    return np.frombuffer(raw, np.uint8).reshape(h, bpl)[:, :w * 4].reshape(h, w, 4).copy()
+
+
+def _pack_frames(built):
+    specs = {}
+    blobs = {}
+    for name, fr_list in built.items():
+        uniq_pms = []
+        idx_by_key = {}
+        entries = []
+        for pm_o, pm_b, dur in fr_list:
+            ko = pm_o.cacheKey()
+            if ko not in idx_by_key:
+                idx_by_key[ko] = len(uniq_pms)
+                uniq_pms.append(pm_o)
+            kb = pm_b.cacheKey()
+            if kb not in idx_by_key:
+                idx_by_key[kb] = len(uniq_pms)
+                uniq_pms.append(pm_b)
+            entries.append([idx_by_key[ko], idx_by_key[kb], dur])
+        arrays = [_pixmap_to_rgba(pm) for pm in uniq_pms]
+        h, w, _ = arrays[0].shape
+        strip = np.hstack(arrays) if len(arrays) > 1 else arrays[0]
+        bio = io.BytesIO()
+        Image.fromarray(strip, "RGBA").save(bio, "PNG", compress_level=1)
+        specs[name] = {"w": w, "h": h, "frames": entries}
+        blobs[name] = bio.getvalue()
+    return specs, blobs
+
+
+def _sprite_cache_sig(species, n, fat_lv, default_eyes, spr):
+    h = hashlib.sha256()
+    h.update(f"v{SPRITE_CACHE_VER}:{species}:{n}:{fat_lv}:{default_eyes or 'soft'}:{FROZEN}".encode())
+    files = [Path(__file__), Path(spr.__file__)]
+    if FROZEN:
+        files.append(Path(sys.executable))
+    if getattr(spr, "IDLE_REFERENCE", None):
+        for fname in ("pet_rig.py", "rig_poses.py", "rig_build.py"):
+            p = Path(__file__).resolve().parent / fname
+            if p.exists():
+                files.append(p)
+        rig_dir = ASSETS / "rig" / species
+        if rig_dir.exists():
+            files.extend(sorted(p for p in rig_dir.iterdir() if p.is_file()))
+    for p in files:
+        try:
+            st = p.stat()
+            h.update(f"|{p.name}:{st.st_size}:{st.st_mtime_ns}".encode())
+        except OSError:
+            pass
+    return h.hexdigest()[:16]
 
 
 class FoodMixin:
@@ -162,6 +285,29 @@ class FoodMixin:
 
     def _build_frames(self, default_eyes=None):
         n = self.n
+        eyes_key = default_eyes or "soft"
+        cache_dir = DATA / "cache"
+        cache_path = cache_dir / f"{self.species}_n{n}_f{self.fat_lv}_{eyes_key}.zip"
+        sig = None
+        if not TEST_MODE:
+            sig = _sprite_cache_sig(self.species, n, self.fat_lv, default_eyes, self.spr)
+            try:
+                if cache_path.exists():
+                    with zipfile.ZipFile(cache_path, "r") as zf:
+                        meta = json.loads(zf.read("meta.json").decode("utf-8"))
+                        if meta.get("sig") == sig:
+                            metrics = meta["metrics"]
+                            self.sprite_logic_h = metrics["sprite_logic_h"]
+                            self.sprite_baseline = metrics["sprite_baseline"]
+                            self.sprite_margin = metrics["sprite_margin"]
+                            self.sprite_ride_heights = tuple(metrics["sprite_ride_heights"])
+                            if "sprite_canvas_w" in metrics:
+                                self.sprite_canvas_w = metrics["sprite_canvas_w"]
+                            specs = meta["anims"]
+                            blobs = {name: zf.read(f"{name}.png") for name in specs}
+                            return LazyFrames(specs, blobs)
+            except Exception:
+                pass
         kw = {"default_eyes": default_eyes} if default_eyes else {}
         if getattr(self.spr, "IDLE_REFERENCE", None):
             # loài dựng từ ảnh mẫu có lớp: chỉ cần tên động tác và khung đứng yên (để đo thân), không vẽ lại mọi khung
@@ -213,28 +359,62 @@ class FoodMixin:
             canvas_width = max(canvas_width, round(getattr(self.spr, "CANVAS_SPAN", 2.0) * idle_height * n))
             self.sprite_canvas_w = canvas_width
             from reference_animation import build_reference_frames
-            return build_reference_frames(ASSETS / idle_reference, self.species, self.spr.ANIMS,
-                                          frames, (canvas_width, canvas_height), baseline,
-                                          idle_height * n, self.fat_extra)
+            built = build_reference_frames(ASSETS / idle_reference, self.species, self.spr.ANIMS,
+                                           frames, (canvas_width, canvas_height), baseline,
+                                           idle_height * n, self.fat_extra)
+        else:
+            def to_pix(arr, name):
+                img = QtGui.QImage(arr.tobytes(), w, h, w * 4, QtGui.QImage.Format_RGBA8888).copy()
+                if name == "curl":   # Quả bóng dùng tâm và bán kính theo lưới pixel gốc để xoay.
+                    return QtGui.QPixmap.fromImage(img.scaled(w * n, h * n, Qt.IgnoreAspectRatio, Qt.FastTransformation))
+                bottom = idle_bottom
+                if name in ("idle", "walk", "run"):
+                    bottom = np.flatnonzero(arr[:, :, 3].any(axis=1))[-1] + 1
+                # Bù phần trong suốt dưới chân sau khi đổi kích thước.
+                top = baseline - round(bottom * height / h)
+                canvas = QtGui.QImage(canvas_width, canvas_height, QtGui.QImage.Format_ARGB32_Premultiplied)
+                canvas.fill(Qt.transparent)
+                painter = QtGui.QPainter(canvas)
+                painter.drawImage(left, top, img.scaled(width, height, Qt.IgnoreAspectRatio, Qt.FastTransformation))
+                painter.end()
+                return QtGui.QPixmap.fromImage(canvas)
 
-        def to_pix(arr, name):
-            img = QtGui.QImage(arr.tobytes(), w, h, w * 4, QtGui.QImage.Format_RGBA8888).copy()
-            if name == "curl":   # Quả bóng dùng tâm và bán kính theo lưới pixel gốc để xoay.
-                return QtGui.QPixmap.fromImage(img.scaled(w * n, h * n, Qt.IgnoreAspectRatio, Qt.FastTransformation))
-            bottom = idle_bottom
-            if name in ("idle", "walk", "run"):
-                bottom = np.flatnonzero(arr[:, :, 3].any(axis=1))[-1] + 1
-            # Bù phần trong suốt dưới chân sau khi đổi kích thước.
-            top = baseline - round(bottom * height / h)
-            canvas = QtGui.QImage(canvas_width, canvas_height, QtGui.QImage.Format_ARGB32_Premultiplied)
-            canvas.fill(Qt.transparent)
-            painter = QtGui.QPainter(canvas)
-            painter.drawImage(left, top, img.scaled(width, height, Qt.IgnoreAspectRatio, Qt.FastTransformation))
-            painter.end()
-            return QtGui.QPixmap.fromImage(canvas)
+            built = {}
+            for name, fr in frames.items():
+                lst = []
+                for a, b, d in fr:
+                    pa = to_pix(a, name)
+                    pb = pa if (b is a or np.array_equal(a, b)) else to_pix(b, name)
+                    lst.append((pa, pb, d))
+                built[name] = lst
 
-        return {name: [(to_pix(a, name), to_pix(b, name), d) for a, b, d in fr]
-                for name, fr in frames.items()}
+        if TEST_MODE:
+            specs = {name: {"w": 0, "h": 0, "frames": []} for name in built}
+            return LazyFrames(specs, prebuilt=built)
+
+        specs, blobs = _pack_frames(built)
+        try:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            metrics = {
+                "sprite_logic_h": self.sprite_logic_h,
+                "sprite_baseline": self.sprite_baseline,
+                "sprite_margin": self.sprite_margin,
+                "sprite_ride_heights": list(self.sprite_ride_heights),
+            }
+            if hasattr(self, "sprite_canvas_w"):
+                metrics["sprite_canvas_w"] = self.sprite_canvas_w
+            tmp = cache_path.with_suffix(".zip.tmp")
+            with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_STORED) as zf:
+                zf.writestr("meta.json", json.dumps({"sig": sig, "metrics": metrics, "anims": specs}))
+                for name, blob in blobs.items():
+                    zf.writestr(f"{name}.png", blob)
+            tmp.replace(cache_path)
+            zips = sorted(cache_dir.glob("*.zip"), key=lambda p: p.stat().st_mtime)
+            for old in zips[:-16]:
+                old.unlink(missing_ok=True)
+        except Exception:
+            pass
+        return LazyFrames(specs, blobs, prebuilt=built)
 
     def _set_fat_level(self, lv):
         self.fat_lv = lv

@@ -782,12 +782,15 @@ def build_reference_frames(path, species, animations, frame_names, size, baselin
     """Dựng toàn bộ động tác của Cú / Bạch Tuộc: {tên: [(ảnh, ảnh nháy mắt, thời gian), ...]}."""
     rig = Rig(species, size, baseline, height, fat)
     out = {}
-    for name in frame_names:
-        poses = animations[name]
-        n = len(poses)
-        frames = []
-        for i, (pose, duration) in enumerate(poses):
-            prev = poses[(i - 1) % n][0]
-            frames.append((rig.pixmap(name, pose, False, i, n, prev), rig.pixmap(name, pose, True, i, n, prev), duration))
-        out[name] = frames
+    try:
+        for name in frame_names:
+            poses = animations[name]
+            n = len(poses)
+            frames = []
+            for i, (pose, duration) in enumerate(poses):
+                prev = poses[(i - 1) % n][0]
+                frames.append((rig.pixmap(name, pose, False, i, n, prev), rig.pixmap(name, pose, True, i, n, prev), duration))
+            out[name] = frames
+    finally:
+        _CACHE.clear()
     return out
