@@ -22,6 +22,7 @@ SHELL_CLASSES = {"Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"
 MY_PID = os.getpid()
 BROWSERS = {"chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "opera_gx.exe", "vivaldi.exe"}
 _window_snapshot = (0.0, [])
+_fg_snapshot = (0.0, None)
 
 
 def frame_rect(hwnd):
@@ -42,7 +43,7 @@ def visible_windows():
     """Danh sách (hwnd, l, t, r, b) từ trên xuống dưới theo thứ tự z. Bỏ cửa sổ của chính pet."""
     global _window_snapshot
     now = time.monotonic()
-    if now - _window_snapshot[0] < 0.15:
+    if now - _window_snapshot[0] < 0.22:
         return _window_snapshot[1]
     res = []
 
@@ -78,9 +79,14 @@ def visible_windows():
 
 def foreground():
     """(hwnd, title, process_name, rect) của cửa sổ đang dùng, hoặc None."""
+    global _fg_snapshot
+    now = time.monotonic()
+    if now - _fg_snapshot[0] < 0.22:
+        return _fg_snapshot[1]
     try:
         hwnd = win32gui.GetForegroundWindow()
         if not hwnd:
+            _fg_snapshot = (now, None)
             return None
         title = win32gui.GetWindowText(hwnd)
         pid = win32process.GetWindowThreadProcessId(hwnd)[1]
@@ -88,8 +94,11 @@ def foreground():
             name = psutil.Process(pid).name().lower()
         except Exception:
             name = ""
-        return hwnd, title, name, frame_rect(hwnd)
+        res = (hwnd, title, name, frame_rect(hwnd))
+        _fg_snapshot = (now, res)
+        return res
     except Exception:
+        _fg_snapshot = (now, None)
         return None
 
 

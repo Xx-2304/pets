@@ -48,6 +48,9 @@ class WeatherOverlay(QtWidgets.QWidget):
 
     def paintEvent(self, event):
         painter = QtGui.QPainter(self)
+        clip = event.rect()
+        if not clip.isEmpty() and clip != self.rect():
+            painter.setClipRect(clip)
         painter.translate(-self.x(), -self.y())
         self.scene.paint(painter, self.geometry())
         painter.end()
@@ -78,7 +81,14 @@ class DesktopWeather(QtCore.QObject):
         self.next_leaf = 0.0
         self.sunrise_at = None
         self.automatic = False
-        self.timer = QtCore.QTimer(self, interval=40, timeout=self._advance)
+        self._deposit_cache = {}
+        self._sun_glow_cache = {}
+        self._last_hub_segs = None
+        self._last_hub_icons = None
+        self._next_surf_age = 0.0
+        self._last_visual_state = None
+        self._sun_tick = 0
+        self.timer = QtCore.QTimer(self, interval=50, timeout=self._advance)
 
     def _advance(self):
         try:
@@ -110,6 +120,8 @@ class DesktopWeather(QtCore.QObject):
             self.leaf = self.leaf_point = None
         self.remaining = 30.0
         self.next_spawn = self.next_seed = self.age
+        self._sun_tick = 0
+        self._last_visual_state = None
         self.reactions.clear()
         self.snow_builders.clear()
         self.last = time.monotonic()
@@ -129,6 +141,12 @@ class DesktopWeather(QtCore.QObject):
         self.sparks.clear()
         self.reactions.clear()
         self.snow_builders.clear()
+        self._deposit_cache.clear()
+        self._sun_glow_cache.clear()
+        self._last_hub_segs = None
+        self._last_hub_icons = None
+        self._next_surf_age = 0.0
+        self._last_visual_state = None
         for overlay in self.overlays.values():
             overlay.close()
             overlay.deleteLater()
@@ -486,6 +504,34 @@ class DesktopWeather(QtCore.QObject):
             pet._set("wave" if species == "owl" else "happy", 1.2)
             pet.emit("drop", 2)
 
+    def _needs_redraw(self):
+        if self.particles or self.sparks:
+            return True
+        if self.kind == "sun":
+            self._sun_tick += 1
+            return self._sun_tick % 2 == 1
+        if self.kind in ("rain", "snow", "wind"):
+            return True
+        # Không có thời tiết đang rơi: chỉ vẽ lại khi vũng nước/tuyết thay đổi, mờ dần, cá nhảy, hoặc dấu tuyết
+        dep_state = []
+        for patch in self.deposits:
+            seg, x = self._locate(patch)
+            fading = patch.life <= 5.2
+            fish_active = bool(patch.fish and self.kind != "snow" and 0 <= self.age - patch.fish < 1.65)
+            if fading or fish_active or patch.marks:
+                return True
+            dep_state.append((patch.kind, round(patch.level * 20), int(x) if x is not None else None,
+                              int(seg.y) if seg is not None else None))
+        leaf_state = None
+        if self.leaf is not None:
+            seg, x = self._locate(self.leaf)
+            leaf_state = (int(x) if x is not None else None, int(seg.y) if seg is not None else None)
+        state = (self.kind, tuple(dep_state), leaf_state)
+        if state != self._last_visual_state:
+            self._last_visual_state = state
+            return True
+        return False
+
     def tick(self):
         now = time.monotonic()
         dt = clamp(now - self.last, 0.0, 0.12)
@@ -505,7 +551,12 @@ class DesktopWeather(QtCore.QObject):
                 self._start_random("rain")
                 return
         self.gust = 48 + 38 * math.sin(self.age * 1.1)
-        self._surfaces()
+        if (self.hub.segs is not self._last_hub_segs or self.hub.icons is not self._last_hub_icons
+                or self.age >= self._next_surf_age):
+            self._last_hub_segs = self.hub.segs
+            self._last_hub_icons = self.hub.icons
+            self._next_surf_age = self.age + 0.25
+            self._surfaces()
         pets = self.pets()
         if self.kind and self.age >= self.next_seed:
             self._screens()
@@ -537,8 +588,9 @@ class DesktopWeather(QtCore.QObject):
                             self._react(pet, floor, pets)
                         else:
                             self._react_after_rain(pet, floor)
-        for overlay in self.overlays.values():
-            overlay.update()
+        if self._needs_redraw():
+            for overlay in self.overlays.values():
+                overlay.update()
         if not (self.kind or self.particles or self.deposits or self.sparks or self.sunrise_at is not None):
             self.stop()
 
@@ -580,28 +632,83 @@ class DesktopWeather(QtCore.QObject):
             t = self.age - started
             fill(int(x - t * 22), int(y - 24 * t * (1 - t)), 2, 2, QtGui.QColor(168, 224, 255, 170))
 
+    def _deposit_pixmap(self, kind, icon, radius, level_q, parity):
+        key = (kind, icon, radius, level_q, parity if (icon and kind == "water") else 0)
+        cached = self._deposit_cache.get(key)
+        if cached is not None:
+            return cached
+        level = level_q / 20.0
+        if kind == "snowman":
+            ox, oy, w, h = -22, -52, 44, 56
+        elif icon and kind == "water":
+            ox, oy, w, h = -radius - 6, -20, 2 * radius + 12, 40
+        elif kind == "ice":
+            ox, oy, w, h = -radius - 6, -16, 2 * radius + 12, 28
+        elif kind == "snow":
+            ox, oy, w, h = -radius - 4, -16, 2 * radius + 8, 22
+        else:
+            ox, oy, w, h = -radius - 4, -16, 2 * radius + 8, 20
+        pm = QtGui.QPixmap(max(1, w), max(1, h))
+        pm.fill(QtCore.Qt.transparent)
+        dp = QtGui.QPainter(pm)
+        dp.translate(-ox, -oy)
+        if icon and kind == "water":
+            self._water(dp, 0, 3, radius, 4 + 9 * level, 1)
+            direction = 1 if parity else -1
+            if level > 0.25:
+                edge = direction * max(0, radius - 2)
+                length = 2 + 8 * level
+                dp.setPen(QtGui.QPen(QtGui.QColor(148, 214, 240, 160), 1.2))
+                dp.drawLine(QtCore.QPointF(edge, 2), QtCore.QPointF(edge, length))
+                dp.setPen(QtCore.Qt.NoPen)
+                dp.setBrush(QtGui.QColor(183, 229, 249, 180))
+                dp.drawEllipse(QtCore.QPointF(edge, length), 1.4, 2.0)
+        elif kind == "ice":
+            self._frost(dp, 0, 0, radius, level, False)
+        elif kind == "water":
+            self._water(dp, 0, 0, radius, 2.5 + 8 * level, 1)
+        elif kind == "snow" and icon:
+            dp.setRenderHint(QtGui.QPainter.Antialiasing, True)
+            dp.setPen(QtCore.Qt.NoPen)
+            depth = 3 + 9 * level
+            dp.setBrush(QtGui.QColor("#9ebfd7"))
+            dp.drawEllipse(QtCore.QRectF(-radius, -depth * .45, radius * 2, depth * .65 + 3))
+            for offset, scale in ((-.59, .58), (.45, .69), (-.16, 1)):
+                half = radius * .4
+                height = depth * scale
+                dp.setBrush(QtGui.QColor("#eef8ff"))
+                dp.drawEllipse(QtCore.QRectF(radius * offset - half, -height, half * 2, height + 1))
+                dp.setBrush(QtGui.QColor("#ffffff"))
+                dp.drawEllipse(QtCore.QRectF(radius * offset - half * .75, -height, half * 1.5, height * .55))
+        elif kind == "snow":
+            width = radius * 2
+            dp.fillRect(-radius, -4, width, 4, QtGui.QColor("#a7c9e2"))
+            dp.fillRect(-radius + 3, -7, width - 6, 4, QtGui.QColor("#ebf7ff"))
+            for offset in range(-radius + 3, radius - 4, 5):
+                dp.fillRect(offset, -8 - (offset * offset % 3), 5, 3, QtGui.QColor("#f8fcff"))
+        elif kind == "snowman":
+            self._snowman(dp, 0, 0, level)
+        dp.end()
+        if len(self._deposit_cache) >= 160:
+            self._deposit_cache.clear()
+        entry = (ox, oy, pm)
+        self._deposit_cache[key] = entry
+        return entry
+
     def _draw_deposit(self, p, patch, seg, x, y):
-        p.save()
-        p.setOpacity(clamp(patch.life / 5, 0, 1))
         icon = self._is_icon(patch.key)
         capacity = min(x - seg.x0, seg.x1 - x)
         spread = (0.9 * capacity if icon else 62) * math.sqrt(patch.level)
         radius = max(0, int(min(capacity, 2 + spread)))
-        if icon and patch.kind == "water":
-            self._water(p, x, y + 3, radius, 4 + 9 * patch.level, 1)
-            direction = 1 if x % 2 else -1
-            if patch.level > 0.25:
-                edge = x + direction * max(0, radius - 2)
-                length = 2 + 8 * patch.level
-                p.setPen(QtGui.QPen(QtGui.QColor(148, 214, 240, 160), 1.2))
-                p.drawLine(QtCore.QPointF(edge, y + 2), QtCore.QPointF(edge, y + length))
-                p.setPen(QtCore.Qt.NoPen)
-                p.setBrush(QtGui.QColor(183, 229, 249, 180))
-                p.drawEllipse(QtCore.QPointF(edge, y + length), 1.4, 2.0)
-        elif patch.kind == "ice":
-            self._frost(p, x, y, radius, patch.level, False)
-        elif patch.kind == "water" and radius > 6:
-            self._water(p, x, y, radius, 2.5 + 8 * patch.level, 1)
+        if not ((icon and patch.kind == "water") or patch.kind in ("ice", "snowman")
+                or (patch.kind == "water" and radius > 6) or (patch.kind == "snow" and radius >= 4)):
+            return
+        p.save()
+        p.setOpacity(clamp(patch.life / 5, 0, 1))
+        level_q = max(1, round(patch.level * 20))
+        ox, oy, pm = self._deposit_pixmap(patch.kind, icon, radius, level_q, x % 2)
+        p.drawPixmap(x + ox, y + oy, pm)
+        if patch.kind == "water" and not icon and radius > 6:
             t = self.age - patch.fish
             if patch.fish and self.kind != "snow" and 0 <= t < 1.6:
                 reach = min(radius * 0.62, 30)
@@ -618,31 +725,11 @@ class DesktopWeather(QtCore.QObject):
                     p.rotate((t - 0.5) * 100)
                     self._fish(p, 0, 0)
                     p.restore()
-        elif patch.kind == "snow" and icon and radius >= 4:
-            p.setRenderHint(QtGui.QPainter.Antialiasing, True)
-            p.setPen(QtCore.Qt.NoPen)
-            depth = 3 + 9 * patch.level
-            p.setBrush(QtGui.QColor("#9ebfd7"))
-            p.drawEllipse(QtCore.QRectF(x - radius, y - depth * .45, radius * 2, depth * .65 + 3))
-            for offset, scale in ((-.59, .58), (.45, .69), (-.16, 1)):
-                half = radius * .4
-                height = depth * scale
-                p.setBrush(QtGui.QColor("#eef8ff"))
-                p.drawEllipse(QtCore.QRectF(x + radius * offset - half, y - height, half * 2, height + 1))
-                p.setBrush(QtGui.QColor("#ffffff"))
-                p.drawEllipse(QtCore.QRectF(x + radius * offset - half * .75, y - height, half * 1.5, height * .55))
-        elif patch.kind == "snow" and radius >= 4:
-            width = radius * 2
-            p.fillRect(x - radius, y - 4, width, 4, QtGui.QColor("#a7c9e2"))
-            p.fillRect(x - radius + 3, y - 7, width - 6, 4, QtGui.QColor("#ebf7ff"))
-            for offset in range(-radius + 3, radius - 4, 5):
-                p.fillRect(x + offset, y - 8 - (offset * offset % 3), 5, 3, QtGui.QColor("#f8fcff"))
+        elif patch.kind == "snow" and not icon and patch.marks:
             for offset, started, action in patch.marks:
                 if abs(offset) < radius - 4:
                     color = QtGui.QColor(120, 174, 205, int(190 * (1 - (self.age - started) / 4.5)))
                     p.fillRect(x + int(offset) - 3, y - 6, 7, 3 if action == "roll" else 1, color)
-        elif patch.kind == "snowman":
-            self._snowman(p, x, y, patch.level)
         p.restore()
 
     @staticmethod
@@ -718,14 +805,23 @@ class DesktopWeather(QtCore.QObject):
         p.fillRect(-14, -42, 27, 3, QtGui.QColor("#304959"))
         p.restore()
 
-    @staticmethod
-    def _sunbeam(p, rect, age):
+    def _sunbeam(self, p, rect, age):
         width, height = rect.width(), rect.height()
         left, top = rect.left(), rect.top()
-        glow = QtGui.QRadialGradient(QtCore.QPointF(left + width * .20, top), max(width, height) * .77)
-        glow.setColorAt(0, QtGui.QColor(255, 223, 157, 43))
-        glow.setColorAt(1, QtGui.QColor(255, 224, 180, 0))
-        p.fillRect(rect, QtGui.QBrush(glow))
+        glow_pm = self._sun_glow_cache.get((width, height))
+        if glow_pm is None:
+            glow_pm = QtGui.QPixmap(max(1, width), max(1, height))
+            glow_pm.fill(QtCore.Qt.transparent)
+            gp = QtGui.QPainter(glow_pm)
+            glow = QtGui.QRadialGradient(QtCore.QPointF(width * .20, 0), max(width, height) * .77)
+            glow.setColorAt(0, QtGui.QColor(255, 223, 157, 43))
+            glow.setColorAt(1, QtGui.QColor(255, 224, 180, 0))
+            gp.fillRect(0, 0, width, height, QtGui.QBrush(glow))
+            gp.end()
+            if len(self._sun_glow_cache) >= 4:
+                self._sun_glow_cache.clear()
+            self._sun_glow_cache[(width, height)] = glow_pm
+        p.drawPixmap(left, top, glow_pm)
         p.setPen(QtCore.Qt.NoPen)
         spacing = width * .34
         shift = (age * 44) % spacing

@@ -147,6 +147,13 @@ class MoodMixin:
         """Bạch tuộc ngủ: da đổi sắc liên tục, rất chậm như đang mơ (loài này đổi màu da theo trạng thái). Không có nấc rời rạc:
         một dải màu mềm trôi chéo qua thân (các màu trong dải tím - hồng - lam, mỗi điểm dừng một nhịp riêng) cộng vài đốm sắc tố
         sáng lên rồi mờ đi lệch pha nhau, giống các tế bào sắc tố trên da bạch tuộc thật."""
+        cache = getattr(self, "_dream_tint_cache", None)
+        if cache is None:
+            cache = self._dream_tint_cache = {}
+        key = (pm.cacheKey(), round(self.t, 3))
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
         t = QtGui.QPixmap(pm)
         w, h = t.width(), t.height()
         ph = self.t * 0.32
@@ -166,6 +173,9 @@ class MoodMixin:
             p.setBrush(QtGui.QColor.fromHsvF(hue / 360.0, 0.38, 1.0, 0.24 * glow))
             p.drawEllipse(QtCore.QPointF(fx * w, fy * h), fr * w, fr * w * 0.8)
         p.end()
+        if len(cache) >= 8:
+            cache.clear()
+        cache[key] = t
         return t
 
     def do_angry(self):

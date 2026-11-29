@@ -240,7 +240,7 @@ class FoodMixin:
         self.fat_lv = lv
         self.fat_extra = FAT_EXTRA[lv]
         self.frames = self._build_frames(self.sp.get("eyes"))      # vẽ lại toàn bộ hình pet với thân to/nhỏ hơn
-        self.frames_soft = self._build_frames() if self.sp.get("eyes") else None
+        self.frames_soft = None
         self.tinted = {}
         self.anim_name = ""
 
