@@ -212,6 +212,12 @@ class Pet(FlyMixin, WaterMixin, LedgerMixin, MoodMixin, FoodMixin, GamesMixin, A
 
         self.fat_lv = level_for(self.st.get("weight", 0.0))
         self.fat_extra = FAT_EXTRA[self.fat_lv]
+        self._last_pos = None
+        self._last_visual_key = None
+        self._tick_cursor = None
+        self._main_ms = 33
+        self._surf_ms = 250
+        self._user_idle_s = 0.0
         self.load_sprites()
         self.refresh_icons()
         self.refresh_segments()
@@ -221,7 +227,7 @@ class Pet(FlyMixin, WaterMixin, LedgerMixin, MoodMixin, FoodMixin, GamesMixin, A
         self.last = time.time()
 
         self.t_main = QtCore.QTimer(self, timeout=self.tick, interval=33)
-        self.t_surf = QtCore.QTimer(self, timeout=self.refresh_segments, interval=250)
+        self.t_surf = QtCore.QTimer(self, timeout=self._refresh_segments_if_visible, interval=250)
         self.t_slow = QtCore.QTimer(self, timeout=self.slow_tick, interval=1000)
         self.t_main.start()
         self.t_surf.start()
@@ -261,9 +267,11 @@ class Pet(FlyMixin, WaterMixin, LedgerMixin, MoodMixin, FoodMixin, GamesMixin, A
         self.u = n / 3.0
 
         self.frames = self._build_frames(self.sp.get("eyes"))
-        self.frames_soft = self._build_frames() if self.sp.get("eyes") else None       # bộ mắt hiền khi đã nguôi giận
+        self.frames_soft = None       # dựng lười khi hết giận (anger < 22) để giảm RAM và thời gian mở app
         self.sh = self.sprite_logic_h               # chiều cao logic của pet (không tính hàng trống đệm quanh khung)
         self.tinted = {}
+        self._last_pos = None
+        self._last_visual_key = None
         self.pad = int(16 * self.dpi)
         self.W = int(max(self.sw + 90 * self.dpi, 340 * self.dpi, self.spr.W * n * 1.2,
                          getattr(self, "sprite_canvas_w", 0) + 4 * n))      # cửa sổ không hẹp hơn khung vẽ (tay giang rộng)
@@ -271,8 +279,23 @@ class Pet(FlyMixin, WaterMixin, LedgerMixin, MoodMixin, FoodMixin, GamesMixin, A
         self.H = self.sh + self.bubble_room + self.pad
         self.resize(self.W, self.H)
 
+    def _active_frames(self):
+        if self.sp.get("eyes") and self.anger < 22:
+            if self.frames_soft is None:
+                self.frames_soft = self._build_frames()
+            return self.frames_soft
+        return self.frames
+
     def _place(self):
-        self.move(int(self.px - self.W / 2), int(self.y - (self.H - self.pad)))
+        pos = (int(self.px - self.W / 2), int(self.y - (self.H - self.pad)))
+        if pos != self._last_pos:
+            self._last_pos = pos
+            self.move(*pos)
+
+    def _refresh_segments_if_visible(self):
+        if self.hidden_by_user or self.auto_hidden:
+            return
+        self.refresh_segments()
 
     # ------------------------------------------------------------------ bề mặt (cửa sổ + sàn)
     def refresh_segments(self):
@@ -412,18 +435,106 @@ class Pet(FlyMixin, WaterMixin, LedgerMixin, MoodMixin, FoodMixin, GamesMixin, A
         self.y = seg.y
         return dx
 
+    def _step_blink(self, now):
+        if now >= self.blink_next:
+            self.blink_until = now + 0.14
+            self.blink_next = now + random.uniform(2.5, 6)
+
+    def _visual_key(self, now):
+        if self.particles:
+            return None
+        if self.state in ("happy", "play", "fly", "roll", "dive_in", "swim", "dive_out", "surf"):
+            return None
+        if (self.tower_balance is not None or abs(self.support_lean) > 0.15
+                or self.tower_compression > 0.001 or self.squash > 0.01):
+            return None
+        if self.pool_lv > 0 or self.sink > 0:
+            return None
+        if self.state == "sleep" and self.dream_at is not None and self.cur_bubble is None and not self.focus_quiet:
+            if 0 <= self.t - self.dream_at < 8.1:
+                return None
+        guide = self.hub.owner_play.guide
+        if guide.hold_progress(self) is not None:
+            return None
+        snack = getattr(self, "shortcut_snack", None)
+        if snack and self.on == ("i", snack.get("name")):
+            return None
+        recoil = now - getattr(self, "shortcut_recoil_at", 0)
+        chew = now - getattr(self, "shortcut_chew_at", 0)
+        if (-0.35 < recoil < 0.35) or (self.state == "eat" and 0 <= chew < 2.85):
+            return None
+        name = self.cur_anim()
+        frames = self._active_frames()[name]
+        total = sum(f[2] for f in frames)
+        tt = (0.0 if name != self.anim_name else self.anim_t) % total
+        frame_idx = len(frames) - 1
+        for idx, f in enumerate(frames):
+            if tt < f[2]:
+                frame_idx = idx
+                break
+            tt -= f[2]
+        blink = name != "surf" and now < self.blink_until
+        hot = bool(self.sp["temper"] and self.anger >= 75)
+        dream_step = int(self.t * 5) if (self.species == "octopus" and self.state == "sleep") else -1
+        soft = self.sp.get("eyes") is not None and self.anger < 22
+        return (
+            name, frame_idx, blink, soft, hot, dream_step,
+            self.face, self.state == "peek", self.cfg["opacity"],
+            self.cur_bubble, guide.pet is self,
+            getattr(self, "meetup_mark_until", 0) > now,
+        )
+
+    def _set_tick_rates(self, main_ms, surf_ms):
+        if TEST_MODE or not hasattr(self, "t_main"):
+            return
+        if main_ms != self._main_ms:
+            self._main_ms = main_ms
+            self.t_main.setInterval(main_ms)
+        if surf_ms != self._surf_ms:
+            self._surf_ms = surf_ms
+            self.t_surf.setInterval(surf_ms)
+
+    def _is_resting(self):
+        return (
+            self.on is not None
+            and self.state in ("sleep", "idle", "sit", "look", "think")
+            and not self.particles
+            and not self.dragging
+            and not self.hover
+            and not self.foods
+            and self.ball is None
+            and not self.errand
+            and not self.goto
+            and self.hang_on is None
+            and self.ride_on is None
+            and not self.social
+            and self.tower_balance is None
+            and abs(self.support_lean) <= 0.15
+            and self.tower_compression <= 0.001
+            and self.squash <= 0.01
+            and self.pool_lv <= 0
+            and self.sink <= 0
+            and not self.hub.owner_play.guide.controls(self)
+            and not (self.state == "sleep" and self.dream_at is not None and self.cur_bubble is None
+                     and not self.focus_quiet and 0 <= self.t - self.dream_at < 8.1)
+            and not getattr(self, "shortcut_snack", None)
+        )
+
     # ------------------------------------------------------------------ vòng lặp chính
     def tick(self):
         now = time.time()
-        dt = clamp(now - self.last, 0.001, 0.05)
+        hidden = self.hidden_by_user or self.auto_hidden
+        resting = self._is_resting()
+        dt = clamp(now - self.last, 0.001, 0.30 if hidden else 0.05)
         self.last = now
         self.t += dt
         self.anim_t += dt
+        self._tick_cursor = None
         if self.state not in ("dive_in", "swim", "dive_out", "surf"):       # hết lặn thì vũng nước tan dần
             self.sink = 0.0
             if self.pool_lv > 0:
                 self.pool_lv = max(0.0, self.pool_lv - 2.5 * dt)
-        if self.wet_until:                                          # người đang ướt: nhỏ giọt
+        if not hidden and self.wet_until:                                    # người đang ướt: nhỏ giọt
             if now > self.wet_until:
                 self.wet_until = 0.0
             elif now - self.last_drip > 0.32:
@@ -445,7 +556,8 @@ class Pet(FlyMixin, WaterMixin, LedgerMixin, MoodMixin, FoodMixin, GamesMixin, A
         elif self.ride_on is not None and self.state != "drag":
             self._ride_follow(dt)
         elif self.state != "drag":
-            self._mouse_ai(dt)
+            if not hidden:
+                self._mouse_ai(dt)
             self._ai(dt)
             self._physics(dt)
         self.squash *= max(0.0, 1.0 - 9.0 * dt)
@@ -459,6 +571,11 @@ class Pet(FlyMixin, WaterMixin, LedgerMixin, MoodMixin, FoodMixin, GamesMixin, A
         self._food_tick(dt)
         self._beg_tick(dt)
         self._seek_tick()
+        if hidden:
+            self._update_bubble(dt)
+            self._last_visual_key = None
+            self._set_tick_rates(250, 1000)
+            return
         self._wing_fx(dt)
         self._burst_fx(dt)
         self._update_particles(dt)
@@ -468,8 +585,20 @@ class Pet(FlyMixin, WaterMixin, LedgerMixin, MoodMixin, FoodMixin, GamesMixin, A
             if self.zzz_t <= 0:
                 self.emit("z")
                 self.zzz_t = 1.4
+        self._step_blink(now)
         self._place()
-        self.update()
+        vkey = self._visual_key(now)
+        if vkey is None or vkey != self._last_visual_key:
+            self._last_visual_key = vkey
+            self.update()
+        if resting and self._is_resting():
+            if self.state == "sleep" or self._user_idle_s > 20:
+                self._set_tick_rates(100, 750)
+            else:
+                self._set_tick_rates(66, 250)
+        else:
+            self._set_tick_rates(33, 250)
+        self._tick_cursor = None
 
     # ------------------------------------------------------------------ bay (cú)
 
@@ -604,6 +733,8 @@ class Pet(FlyMixin, WaterMixin, LedgerMixin, MoodMixin, FoodMixin, GamesMixin, A
         self.state = state
         self.state_t = dur
         self.quirk = None                                           # đổi trạng thái thì thôi biến thể động tác (xem _quirk)
+        if state not in ("sleep", "idle", "sit", "look", "think"):
+            self._set_tick_rates(33, 250)
 
     def _quirk(self, anim, state, dur):
         """Vào trạng thái `state` nhưng vẽ bằng động tác riêng `anim` (ngủ gật, đếm xu...): các trạng thái
@@ -1525,7 +1656,7 @@ class Pet(FlyMixin, WaterMixin, LedgerMixin, MoodMixin, FoodMixin, GamesMixin, A
             return "hungry"
         if self.st["happy"] < 25:
             return "sad"
-        mx, _my = winutil.cursor_pos()
+        mx, _my = self._tick_cursor or winutil.cursor_pos()
         dx = mx - self.px
         if 120 * self.u < abs(dx) < 900 * self.u:   # quay đầu nhìn theo con trỏ
             return "look_l" if dx < 0 else "look_r"
@@ -1564,8 +1695,7 @@ class Pet(FlyMixin, WaterMixin, LedgerMixin, MoodMixin, FoodMixin, GamesMixin, A
                 name = "shortcut_wipe"
         if name != self.anim_name:
             self.anim_name, self.anim_t = name, 0.0
-        soft = self.frames_soft is not None and self.anger < 22
-        frames = (self.frames_soft if soft else self.frames)[name]
+        frames = self._active_frames()[name]
         total = sum(f[2] for f in frames)
         tt = self.anim_t % total
         cur = frames[-1]
@@ -1576,9 +1706,7 @@ class Pet(FlyMixin, WaterMixin, LedgerMixin, MoodMixin, FoodMixin, GamesMixin, A
             tt -= f[2]
 
         # chớp mắt
-        if now >= self.blink_next:
-            self.blink_until = now + 0.14
-            self.blink_next = now + random.uniform(2.5, 6)
+        self._step_blink(now)
         img = cur[1] if name != "surf" and now < self.blink_until else cur[0]
         if name == "peck" and dip > .8:
             img = cur[1]
@@ -1884,6 +2012,7 @@ class Pet(FlyMixin, WaterMixin, LedgerMixin, MoodMixin, FoodMixin, GamesMixin, A
 
     # ------------------------------------------------------------------ chuột
     def mousePressEvent(self, e):
+        self._set_tick_rates(33, 250)
         if e.button() == Qt.LeftButton:
             if self.hub.owner_play.enabled and not self.seek:
                 self.guide_pressed = True
@@ -2132,6 +2261,7 @@ class Pet(FlyMixin, WaterMixin, LedgerMixin, MoodMixin, FoodMixin, GamesMixin, A
     # ------------------------------------------------------------------ tương tác mở rộng
     def enterEvent(self, e):
         self.hover = True
+        self._set_tick_rates(33, 250)
 
     def leaveEvent(self, e):
         self.hover = False
@@ -2150,6 +2280,7 @@ class Pet(FlyMixin, WaterMixin, LedgerMixin, MoodMixin, FoodMixin, GamesMixin, A
             return
         now = time.time()
         cx, cy = winutil.cursor_pos()
+        self._tick_cursor = (cx, cy)
         speed = 0.0
         if self.cursor_prev is not None:
             speed = math.hypot(cx - self.cursor_prev[0], cy - self.cursor_prev[1]) / max(now - self.cursor_prev[2], 0.001)
@@ -2316,6 +2447,11 @@ class Pet(FlyMixin, WaterMixin, LedgerMixin, MoodMixin, FoodMixin, GamesMixin, A
         if self.slow_n % 30 == 0:
             self.st["last_seen"] = now
             save_json(self.state_file, self.st)
+            cutoff = time.monotonic() - 120.0
+            if hasattr(self.frames, "cleanup_idle"):
+                self.frames.cleanup_idle(cutoff)
+            if self.frames_soft is not None and hasattr(self.frames_soft, "cleanup_idle"):
+                self.frames_soft.cleanup_idle(cutoff)
 
         # hẹn giờ
         for item in list(self.timers):
@@ -2357,6 +2493,7 @@ class Pet(FlyMixin, WaterMixin, LedgerMixin, MoodMixin, FoodMixin, GamesMixin, A
             self._food_personality(now, d)
         self._check_fat(now)
         idle = winutil.idle_seconds()
+        self._user_idle_s = idle
         if not guided and self.prev_idle > 600 and idle < 3 and self.cfg["chatty"] and self.state not in ("sleep", "drag"):
             self.say(random.choice(self.MSG["back"]), 4, sound="happy")
             if self.on is not None:

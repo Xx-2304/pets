@@ -331,6 +331,8 @@ class Rig:
         self.z = self.meta["z"]
         self.stage_pos = self.meta.get("stage_pos", {})            # cú: góc trên-trái từng giai đoạn cánh (xem _owl_layers)
         self.cache, self.face_cache = {}, {}
+        self._limb_cache, self._warp_cache = {}, {}
+        self._yy, self._xx = np.indices((self.ch, self.cw), dtype=np.float32)
         self.gestures = rig_poses.GESTURES[species]
         self.eyes = self._find_eyes()
         body = self.layers["body_open"]
@@ -570,6 +572,14 @@ class Rig:
 
     # ---------------------------------------------------------------- một chi
     def _draw_limb(self, pixels, limb, p, geo):
+        lkey = (limb.name, p["theta"], p["dx"], p["dy"], p["stretch"], p["widen"],
+                p.get("taper", 0.0), tuple(p["bends"]), geo)
+        cached = self._limb_cache.get(lkey)
+        if cached is not None:
+            if cached is not False:
+                y0, y1, x0, x1, draw, vals = cached
+                pixels[y0:y1, x0:x1][draw] = vals
+            return
         sx, sy, by, hx, hy = geo
         wk, hk = self.wk, self.hk
         pv = limb.p0[1] / hk
@@ -583,6 +593,7 @@ class Rig:
         x0, x1 = max(0, int(cx - rx)), min(self.cw, int(cx + rx) + 1)
         y0, y1 = max(0, int(cy - ry)), min(self.ch, int(cy + ry) + 1)
         if x1 <= x0 or y1 <= y0:
+            self._limb_cache[lkey] = False
             return
         yy, xx = np.mgrid[y0:y1, x0:x1].astype(np.float64)
         u = (xx + .5 - self.cw / 2) / self.width / sx
@@ -654,9 +665,11 @@ class Rig:
                 for _ in range(1 if limb.kind == "wing" else self.outline_px):     # cánh: viền mảnh 1px cho sắc mà không đậm
                     inner &= _shift(inner, 1, 0) & _shift(inner, -1, 0) & _shift(inner, 0, 1) & _shift(inner, 0, -1)
                 patch[draw & ~inner, :3] = EDGE_DARK[self.species]
-            pixels[y0:y1, x0:x1][draw] = patch[draw]
+            vals = patch[draw]
         else:
-            pixels[y0:y1, x0:x1][draw] = col[draw]
+            vals = col[draw]
+        self._limb_cache[lkey] = (y0, y1, x0, x1, draw, vals)
+        pixels[y0:y1, x0:x1][draw] = vals
 
     def _draw_stage(self, pixels, key, side, geo):
         """Cánh cú ở một GIAI ĐOẠN xoè (ảnh tham khảo đã cắt, xem tools/owl_art.py): dán nguyên mảnh cánh của giai đoạn `key` (bên `side`)
@@ -668,7 +681,7 @@ class Rig:
         ox, oy = self.stage_pos[name]
         sx, sy, by, hx, hy = geo
         head = rig_poses.clamp((.80 - OWL_SHOULDER_V) / .42, 0.0, 1.0)
-        yy, xx = np.indices((self.ch, self.cw), dtype=np.float32)
+        yy, xx = self._yy, self._xx
         u = (xx + .5 - self.cw / 2) / self.width / sx
         v = 1 + ((yy + .5 - self.baseline) / self.height - by / 40) / sy
         qx = (u + .5) * self.wk - head * hx / 55 * self.wk              # toạ độ trong ô thân đã thu nhỏ, trừ độ dời của vai
@@ -694,23 +707,31 @@ class Rig:
         if pose.get("eyes") == "sleep":
             hy *= .38                                               # ngủ gục đầu vừa phải: đầu hạ nhiều làm thân bị ép lún xuống
         geo = (sx, sy, by, hx, hy)
-        yy, xx = np.indices((ch, cw), dtype=np.float32)
-        u = (xx + .5 - cw / 2) / self.width / sx
-        v = 1 + ((yy + .5 - self.baseline) / self.height - by / 40) / sy
-        head = np.clip((.80 - v) / .42, 0, 1)
         tilt = pose.get("tilt", 0.0)                                   # nghiêng đầu: phần đầu trượt ngang, càng cao càng nhiều
-        src_x = u - head * hx / 55 - head * tilt * np.maximum(.62 - v, 0) / 13
-        narrow = HEAD_NARROW.get(self.species, 0.0)
-        if narrow:                                                     # đầu nhỏ lại: lấy mẫu rộng hơn ở nửa trên (trên vai tay), thân dưới giữ nguyên
-            src_x = src_x * (1 + narrow * np.clip((.56 - v) / .30, 0, 1))
-        src_y = v - head * hy / 55
-        mouth_y = .46 if self.species == "owl" else MOUTH_ROW["octopus"] - .005             # há mỏ / miệng cục bộ khi ăn, nói, mổ
-        mouth = np.exp(-(u / .082) ** 2 - ((v - mouth_y) / .075) ** 2)
-        src_y = src_y - mouth * pose.get("beak", 0) * (v - mouth_y) * .10        # hàm dưới hạ nhẹ; lòng miệng vẽ riêng trên mặt (_mouth)
-        ix = np.floor((src_x + .5) * self.wk).astype(int)
-        iy = np.floor(src_y * self.hk).astype(int)
-        valid = (ix >= 0) & (ix < self.wk) & (iy >= 0) & (iy < self.hk)
-        ixc, iyc = ix.clip(0, self.wk - 1), iy.clip(0, self.hk - 1)
+        beak = pose.get("beak", 0)
+        wkey = (geo, tilt, beak)
+        warp = self._warp_cache.get(wkey)
+        if warp is None:
+            yy, xx = self._yy, self._xx
+            u = (xx + .5 - cw / 2) / self.width / sx
+            v = 1 + ((yy + .5 - self.baseline) / self.height - by / 40) / sy
+            head = np.clip((.80 - v) / .42, 0, 1)
+            src_x = u - head * hx / 55 - head * tilt * np.maximum(.62 - v, 0) / 13
+            narrow = HEAD_NARROW.get(self.species, 0.0)
+            if narrow:                                                     # đầu nhỏ lại: lấy mẫu rộng hơn ở nửa trên (trên vai tay), thân dưới giữ nguyên
+                src_x = src_x * (1 + narrow * np.clip((.56 - v) / .30, 0, 1))
+            src_y = v - head * hy / 55
+            mouth_y = .46 if self.species == "owl" else MOUTH_ROW["octopus"] - .005             # há mỏ / miệng cục bộ khi ăn, nói, mổ
+            mouth = np.exp(-(u / .082) ** 2 - ((v - mouth_y) / .075) ** 2)
+            src_y = src_y - mouth * beak * (v - mouth_y) * .10        # hàm dưới hạ nhẹ; lòng miệng vẽ riêng trên mặt (_mouth)
+            ix = np.floor((src_x + .5) * self.wk).astype(int)
+            iy = np.floor(src_y * self.hk).astype(int)
+            valid = (ix >= 0) & (ix < self.wk) & (iy >= 0) & (iy < self.hk)
+            ixc, iyc = ix.clip(0, self.wk - 1), iy.clip(0, self.hk - 1)
+            warp = (valid, ixc, iyc)
+            self._warp_cache[wkey] = warp
+        else:
+            valid, ixc, iyc = warp
         pixels = np.zeros((ch, cw, 4), np.uint8)
         limb_pose, behind = self.gestures(name, pose, idx, count, prev)
         staged = set()                                              # cánh đang ở một giai đoạn xoè: nằm SAU thân và chân (như ảnh tham khảo)
@@ -761,12 +782,15 @@ def build_reference_frames(path, species, animations, frame_names, size, baselin
     """Dựng toàn bộ động tác của Cú / Bạch Tuộc: {tên: [(ảnh, ảnh nháy mắt, thời gian), ...]}."""
     rig = Rig(species, size, baseline, height, fat)
     out = {}
-    for name in frame_names:
-        poses = animations[name]
-        n = len(poses)
-        frames = []
-        for i, (pose, duration) in enumerate(poses):
-            prev = poses[(i - 1) % n][0]
-            frames.append((rig.pixmap(name, pose, False, i, n, prev), rig.pixmap(name, pose, True, i, n, prev), duration))
-        out[name] = frames
+    try:
+        for name in frame_names:
+            poses = animations[name]
+            n = len(poses)
+            frames = []
+            for i, (pose, duration) in enumerate(poses):
+                prev = poses[(i - 1) % n][0]
+                frames.append((rig.pixmap(name, pose, False, i, n, prev), rig.pixmap(name, pose, True, i, n, prev), duration))
+            out[name] = frames
+    finally:
+        _CACHE.clear()
     return out

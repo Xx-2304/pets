@@ -397,7 +397,10 @@ class AppsMixin:
 
     def refresh_icons(self):
         previous = {icon["name"]: (icon["ix0"], icon["iy0"]) for icon in getattr(self, "icons", ())}
-        self.icons = winutil.desktop_icons() if self.cfg["desktop_icons"] else []
+        if self.companion and self.cfg["desktop_icons"] == self.hub.cfg["desktop_icons"]:
+            self.icons = list(self.hub.icons) if self.cfg["desktop_icons"] else []
+        else:
+            self.icons = winutil.desktop_icons() if self.cfg["desktop_icons"] else []
         if self is self.hub and getattr(self, "shortcut_bite_effects", None):
             self._follow_shortcut_bites()
         names = self.hub.cfg.get("desktop_meetups", [])
@@ -720,4 +723,4 @@ class AppsMixin:
             except Exception:
                 self.temp_c = None
                 return  # máy không cho đọc nhiệt độ -> thôi
-            time.sleep(60)
+            time.sleep(180)
