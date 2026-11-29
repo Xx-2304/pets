@@ -525,7 +525,7 @@ class Pet(FlyMixin, WaterMixin, LedgerMixin, MoodMixin, FoodMixin, GamesMixin, A
         now = time.time()
         hidden = self.hidden_by_user or self.auto_hidden
         resting = self._is_resting()
-        dt = clamp(now - self.last, 0.001, 0.30 if (hidden or resting) else 0.05)
+        dt = clamp(now - self.last, 0.001, 0.30 if hidden else 0.05)
         self.last = now
         self.t += dt
         self.anim_t += dt
